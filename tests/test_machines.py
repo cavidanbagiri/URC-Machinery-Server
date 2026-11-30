@@ -17,6 +17,8 @@ from repositories.daily_fault_repository import DailyFaultRepository
 from repositories.forum_repository import ForumRepository
 from repositories.machines_repository import (
     AllMachineRepository,
+    build_type_site_section,
+    site_bucket,
     summarize_territory_machines,
     territory_site_key,
 )
@@ -125,6 +127,67 @@ class TerritoryMachineSummaryTests(unittest.TestCase):
         self.assertIn("summarize_territory_machines(", source)
         self.assertIn('"rental_total": rental_total', source)
         self.assertIn('"by_territory": by_territory', source)
+
+
+class TypeSitePivotTests(unittest.TestCase):
+    """Dashboard: equipment type × site tables (fleet + rental)."""
+
+    def test_site_buckets_fold_the_free_text_names(self):
+        self.assertEqual(site_bucket("SRU"), "sru")
+        self.assertEqual(site_bucket(" sru "), "sru")
+        self.assertEqual(site_bucket("SRU Şantiyesi"), "sru")
+        self.assertEqual(site_bucket("Dcu"), "dcu")
+        self.assertEqual(site_bucket("OFİS"), "ofis")
+        self.assertEqual(site_bucket("Merkez Ofis"), "ofis")
+        self.assertEqual(site_bucket("Garaj-Ambar"), "other")
+        self.assertEqual(site_bucket(None), "other")
+
+    def test_section_rows_are_sorted_and_totalled(self):
+        section = build_type_site_section(
+            {
+                1: {"sru": 2, "dcu": 2, "ofis": 0, "other": 0},
+                2: {"sru": 0, "dcu": 0, "ofis": 22, "other": 0},
+                3: {"sru": 0, "dcu": 0, "ofis": 0, "other": 0},
+            },
+            {1: "Forklift", 2: "Binek Araç"},
+        )
+
+        # Boş satırlar düşer, kalanlar toplama göre azalan sıralanır.
+        self.assertEqual(
+            [row["type_name"] for row in section["rows"]],
+            ["Binek Araç", "Forklift"],
+        )
+        self.assertEqual(section["rows"][1]["counts"], {
+            "sru": 2,
+            "dcu": 2,
+            "ofis": 0,
+            "other": 0,
+        })
+        self.assertEqual(section["rows"][1]["total"], 4)
+        self.assertEqual(section["grand_totals"], {
+            "sru": 2,
+            "dcu": 2,
+            "ofis": 22,
+            "other": 0,
+        })
+        self.assertEqual(section["grand_total"], 26)
+
+    def test_unknown_type_is_labelled(self):
+        section = build_type_site_section(
+            {None: {"sru": 1, "dcu": 0, "ofis": 0, "other": 0}},
+            {},
+        )
+
+        self.assertIsNone(section["rows"][0]["type_id"])
+        self.assertEqual(section["rows"][0]["type_name"], "Bilinmeyen tip")
+
+    def test_type_site_pivot_filters_scrap_machines_and_counts_rentals(self):
+        source = getsource(AllMachineRepository.get_type_site_pivot)
+
+        self.assertIn(SCRAP_CALL, source)
+        self.assertIn("MachineRentalModel", source)
+        self.assertIn("site_bucket(", source)
+        self.assertIn("build_type_site_section(", source)
 
 
 class ScrapFilteredModuleListTests(unittest.TestCase):

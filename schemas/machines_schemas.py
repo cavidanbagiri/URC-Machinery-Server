@@ -270,6 +270,41 @@ class PivotTableSchema(BaseModel):
 
 
 # =========================================================
+# EKİPMAN TİPİ × ŞANTİYE (Dashboard son satırı)
+# =========================================================
+
+class SitePivotColumnSchema(BaseModel):
+    """One fixed column of the two type × site tables (``sru`` → "Proje SRU")."""
+
+    key: str
+    name: str
+
+
+class TypeSitePivotRowSchema(BaseModel):
+    #: ``None`` = makinelerin tipi tanımlı değil ("Bilinmeyen tip" satırı).
+    type_id: Optional[int] = None
+    type_name: str
+    counts: dict[str, int]        # { "sru": 2, "dcu": 2, "ofis": 0, "other": 0 }
+    total: int
+
+
+class TypeSitePivotSectionSchema(BaseModel):
+    """One table: rows + per-column totals + grand total."""
+
+    rows: list[TypeSitePivotRowSchema]
+    grand_totals: dict[str, int]
+    grand_total: int
+
+
+class TypeSitePivotTableSchema(BaseModel):
+    """Dashboard: kendi filo ve kiralık makineler için aynı sütunlu iki tablo."""
+
+    columns: list[SitePivotColumnSchema]
+    fleet: TypeSitePivotSectionSchema
+    rental: TypeSitePivotSectionSchema
+
+
+# =========================================================
 # REPAIR TYPE (Settings lookup)
 # =========================================================
 

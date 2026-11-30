@@ -29,6 +29,7 @@ from schemas.machines_schemas import (
     CreateCompanySchema, FetchCompanySchema,
     CreateCarStatusSchema, UpdateCarStatusSchema,
     FetchCarStatusSchema, StatusStatisticsSchema, PivotTableSchema,
+    TypeSitePivotTableSchema,
     CreateRepairTypeSchema, FetchRepairTypeSchema,
     CreateGarageServiceSchema, FetchGarageServiceSchema,
     FetchMachinePhotoSchema,
@@ -823,6 +824,26 @@ async def get_pivot_statistics(
         raise HTTPException(
             status_code=500,
             detail=f"Pivot istatistikleri getirilemedi: {e}",
+        )
+
+
+@router.get(
+    "/statistics/type-site",
+    response_model=TypeSitePivotTableSchema,
+)
+async def get_type_site_statistics(
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """Dashboard'ın son satırı: ekipman tipi × şantiye (filo + kiralık)."""
+    try:
+        repo = AllMachineRepository(db)
+        return await repo.get_type_site_pivot()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Ekipman tipi dağılımı getirilemedi: {e}",
         )
 
 

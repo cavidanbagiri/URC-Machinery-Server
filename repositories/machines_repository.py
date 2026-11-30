@@ -90,6 +90,96 @@ def summarize_territory_machines(fleet_rows, rental_rows):
 
 
 # =========================================================
+# EKİPMAN TİPİ × ŞANTİYE TABLOLARI (Dashboard, son satır)
+# =========================================================
+# Dashboard'un son satırında iki tablo yan yana durur: kendi filomuz ve
+# kiralık makineler. İkisi de aynı sütunları gösterir; böylece satırlar
+# karşılaştırılabilir. Şantiye adları serbest metin olabildiği için (kiralık
+# ``site_name``) eşleştirme :func:`territory_site_key` ile yapılır — KPI
+# kartlarındaki ``summarize_territory_machines`` ile aynı katlama.
+PROJECT_SITE_BUCKETS = (("sru", "Proje SRU"), ("dcu", "Proje DCU"))
+OFFICE_SITE_KEY = "ofis"
+OFFICE_SITE_LABEL = "Ofis"
+OTHER_SITE_KEY = "other"
+OTHER_SITE_LABEL = "Diğer"
+
+TYPE_SITE_COLUMNS = PROJECT_SITE_BUCKETS + (
+    (OFFICE_SITE_KEY, OFFICE_SITE_LABEL),
+    (OTHER_SITE_KEY, OTHER_SITE_LABEL),
+)
+TYPE_SITE_COLUMN_KEYS = tuple(key for key, _ in TYPE_SITE_COLUMNS)
+
+#: Tipi tanımlanmamış makineler tek bir satırda toplanır.
+UNKNOWN_TYPE_NAME = "Bilinmeyen tip"
+
+
+def site_bucket(name: Optional[str]) -> str:
+    """Fold a territory / rental site name into a dashboard column key.
+
+    ``SRU`` / ``DCU`` are matched by their folded prefix (``"SRU Şantiyesi"``
+    still counts as SRU), the office is matched by the ``ofis`` keyword (so
+    ``"Merkez Ofis"`` works too) and everything else falls into ``other``.
+    """
+
+    folded = territory_site_key(name)
+    if not folded:
+        return OTHER_SITE_KEY
+
+    for key, _ in PROJECT_SITE_BUCKETS:
+        if folded.startswith(key):
+            return key
+
+    if OFFICE_SITE_KEY in folded:
+        return OFFICE_SITE_KEY
+
+    return OTHER_SITE_KEY
+
+
+def empty_site_counts() -> dict:
+    """Zeroed ``{column_key: 0}`` map used while grouping by machine type."""
+
+    return {key: 0 for key in TYPE_SITE_COLUMN_KEYS}
+
+
+def build_type_site_section(counts_by_type: dict, type_names: dict) -> dict:
+    """Build one table (rows + totals) from ``{type_id: {bucket: count}}``.
+
+    Rows without any machine are dropped and the rest is sorted by total
+    (descending) so the biggest equipment groups read first. ``Grand_totals``
+    always carries every column key — the frontend uses it to decide whether
+    the ``Diğer`` column is worth showing.
+    """
+
+    rows = []
+    grand_totals = empty_site_counts()
+    grand_total = 0
+
+    for type_id, counts in counts_by_type.items():
+        row_total = sum(counts.values())
+        if row_total <= 0:
+            continue
+
+        rows.append({
+            "type_id": type_id,
+            "type_name": type_names.get(type_id) or UNKNOWN_TYPE_NAME,
+            "counts": {key: counts.get(key, 0) for key in TYPE_SITE_COLUMN_KEYS},
+            "total": row_total,
+        })
+
+        for key in TYPE_SITE_COLUMN_KEYS:
+            grand_totals[key] += counts.get(key, 0)
+        grand_total += row_total
+
+    rows.sort(key=lambda row: (-row["total"], row["type_name"].casefold()))
+
+    return {
+        "rows": rows,
+        "grand_totals": grand_totals,
+        "grand_total": grand_total,
+    }
+
+
+# =========================================================
 # BASE LOOKUP REPOSITORY (daxili köməkçi)
 # =========================================================
 
@@ -735,6 +825,68 @@ class AllMachineRepository:
             "rows": rows,
             "grand_totals": grand_totals,
             "grand_total": grand_total,
+        }
+
+    async def get_type_site_pivot(self) -> dict:
+        """Equipment type × site tables of the dashboard's last row.
+
+        Two independent tables share one set of fixed columns
+        (``Proje SRU`` / ``Proje DCU`` / ``Ofis`` / ``Diğer``):
+
+        * ``fleet``  — our own machines (scrapped ones excluded, exactly like
+          every other dashboard counter),
+        * ``rental`` — the rented equipment grouped by its free-text site.
+
+        Rental sites are folded with :func:`site_bucket`, so ``"sru"``,
+        ``"SRU Şantiyesi"`` and ``"Merkez Ofis"`` land in the right column.
+        The ``other`` column keeps machines that work somewhere else (garage,
+        a site that has no territory row yet, ...) so both grand totals stay
+        equal to the KPI cards' totals.
+        """
+
+        types_result = await self.db.execute(
+            select(TypeTransportModel).order_by(TypeTransportModel.id)
+        )
+        types = list(types_result.scalars().all())
+        type_names = {t.id: t.name for t in types}
+
+        fleet_query = (
+            select(
+                AllMachineModel.type_id.label("type_id"),
+                TerritoryModel.name.label("site_name"),
+                func.count(AllMachineModel.id).label("count"),
+            )
+            .outerjoin(
+                TerritoryModel,
+                AllMachineModel.territory_id == TerritoryModel.id,
+            )
+            .where(exclude_scrap_machines())
+            .group_by(AllMachineModel.type_id, TerritoryModel.name)
+        )
+        fleet_counts: dict = {}
+        for row in (await self.db.execute(fleet_query)).all():
+            counts = fleet_counts.setdefault(row.type_id, empty_site_counts())
+            counts[site_bucket(row.site_name)] += int(row.count or 0)
+
+        rental_query = (
+            select(
+                MachineRentalModel.machine_type_id.label("type_id"),
+                MachineRentalModel.site_name.label("site_name"),
+                func.count(MachineRentalModel.id).label("count"),
+            )
+            .group_by(MachineRentalModel.machine_type_id, MachineRentalModel.site_name)
+        )
+        rental_counts: dict = {}
+        for row in (await self.db.execute(rental_query)).all():
+            counts = rental_counts.setdefault(row.type_id, empty_site_counts())
+            counts[site_bucket(row.site_name)] += int(row.count or 0)
+
+        return {
+            "columns": [
+                {"key": key, "name": name} for key, name in TYPE_SITE_COLUMNS
+            ],
+            "fleet": build_type_site_section(fleet_counts, type_names),
+            "rental": build_type_site_section(rental_counts, type_names),
         }
 
 
