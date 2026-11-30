@@ -327,6 +327,136 @@ def build_top_machines(
 
 
 # =========================================================
+# FAULT TREND (haftalık / aylık arıza sayısı)
+# =========================================================
+# The "Arşiv" tab shows the last four weeks and the last four months. One extra
+# period is computed *before* them, so even the oldest displayed bar has a
+# previous-period value to compare with ("% değişim" + arrow).
+TREND_PERIODS = ("weekly", "monthly")
+TREND_BUCKET_COUNT = 4
+TREND_CANCELLED_STATUS = "iptal"
+
+
+def _month_start(value: date) -> date:
+    return value.replace(day=1)
+
+
+def _shift_months(value: date, months: int) -> date:
+    """First day of the month ``months`` away from ``value`` (negatives allowed)."""
+    index = value.year * 12 + (value.month - 1) + months
+    return date(index // 12, index % 12 + 1, 1)
+
+
+def _week_start(value: date) -> date:
+    """Monday of the ISO week ``value`` belongs to."""
+    return value - timedelta(days=value.weekday())
+
+
+def trend_ranges(
+    period: str = "weekly",
+    buckets: int = TREND_BUCKET_COUNT,
+    today: Optional[date] = None,
+) -> list[dict[str, Any]]:
+    """Return ``buckets + 1`` period ranges, oldest first.
+
+    Weeks run Monday → Sunday; months are calendar months. The extra range at
+    the front is the period just before the first displayed one and only feeds
+    the comparison of the oldest bar.
+    """
+    current = today or date.today()
+    count = max(1, int(buckets)) + 1
+    ranges: list[dict[str, Any]] = []
+
+    for offset in range(count - 1, -1, -1):
+        if period == "monthly":
+            start = _shift_months(_month_start(current), -offset)
+            end = _shift_months(start, 1) - timedelta(days=1)
+            key = f"{start.year}-{start.month:02d}"
+        else:
+            start = _week_start(current) - timedelta(weeks=offset)
+            end = start + timedelta(days=6)
+            iso_year, iso_week = start.isocalendar()[:2]
+            key = f"{iso_year}-W{iso_week:02d}"
+        ranges.append({"key": key, "start": start, "end": end})
+
+    return ranges
+
+
+def _trend_change(
+    count: int, previous: Optional[int]
+) -> tuple[Optional[float], str]:
+    """Percent change against the previous period plus its direction."""
+    if previous is None:
+        return None, "flat"
+    if previous == 0:
+        # 0 → N has no percentage; the card shows "yeni" instead.
+        return (None, "new") if count > 0 else (0.0, "flat")
+
+    percent = round((count - previous) / previous * 100, 1)
+    if percent > 0:
+        return percent, "up"
+    if percent < 0:
+        return percent, "down"
+    return 0.0, "flat"
+
+
+def build_fault_trend(
+    items: list[dict[str, Any]],
+    period: str = "weekly",
+    buckets: int = TREND_BUCKET_COUNT,
+    today: Optional[date] = None,
+) -> dict[str, Any]:
+    """Count repair records per week / month for the archive trend card.
+
+    The count follows ``entry_date`` (the day the fault was opened) and skips
+    cancelled records — the same definition the type and garage breakdowns use,
+    so the bars never disagree with the rest of the archive panels.
+    """
+    safe_period = period if period in TREND_PERIODS else "weekly"
+    shown = max(1, int(buckets))
+    ranges = trend_ranges(safe_period, shown, today)
+    counts = [0] * len(ranges)
+
+    for item in items:
+        if item.get("status") == TREND_CANCELLED_STATUS:
+            continue
+        entry_date = item.get("entry_date")
+        if entry_date is None:
+            continue
+        for index, bucket_range in enumerate(ranges):
+            if bucket_range["start"] <= entry_date <= bucket_range["end"]:
+                counts[index] += 1
+                break
+
+    rows: list[dict[str, Any]] = []
+    first_index = len(ranges) - shown
+    for index, bucket_range in enumerate(ranges[first_index:], start=first_index):
+        previous = counts[index - 1] if index > 0 else None
+        percent, direction = _trend_change(counts[index], previous)
+        rows.append(
+            {
+                **bucket_range,
+                "count": counts[index],
+                "previous_count": previous,
+                "change_percent": percent,
+                "direction": direction,
+                "is_current": index == len(ranges) - 1,
+            }
+        )
+
+    latest = rows[-1]
+    return {
+        "period": safe_period,
+        "buckets": rows,
+        "total": sum(row["count"] for row in rows),
+        "current_count": latest["count"],
+        "previous_count": latest["previous_count"],
+        "change_percent": latest["change_percent"],
+        "direction": latest["direction"],
+    }
+
+
+# =========================================================
 # REPOSITORY
 # =========================================================
 
@@ -906,6 +1036,12 @@ class RepairRepository:
             ],
             "by_type": by_type,
             "top_machines": build_top_machines(items),
+            # Arşiv sekmesindeki "Haftalık | Aylık arıza sayısı" kartı. Kayıtlar
+            # bu noktada zaten bellekte olduğu için ek sorgu gerekmez.
+            "trend": {
+                "weekly": build_fault_trend(items, "weekly"),
+                "monthly": build_fault_trend(items, "monthly"),
+            },
         }
 
     async def get_machine_options(

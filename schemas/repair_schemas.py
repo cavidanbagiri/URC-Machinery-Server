@@ -294,6 +294,45 @@ class RepairSummaryMachineSchema(BaseModel):
     last_entry_date: Optional[date] = None
 
 
+TrendDirection = Literal["up", "down", "flat", "new"]
+
+
+class RepairTrendBucketSchema(BaseModel):
+    """Tek dönem (bir hafta veya bir ay) arıza sayısı.
+
+    ``previous_count`` / ``change_percent`` / ``direction`` alanları bir önceki
+    döneme göre karşılaştırmayı taşır; kart bunları ok (▲/▼) ve yüzde olarak
+    gösterir. ``direction == "new"`` önceki dönemde hiç kayıt olmadığı anlamına
+    gelir (0'a bölme yapılmaz, ``change_percent`` ``None`` kalır).
+    """
+
+    key: str
+    start: date
+    end: date
+    count: int = 0
+    previous_count: Optional[int] = None
+    change_percent: Optional[float] = None
+    direction: TrendDirection = "flat"
+    is_current: bool = False
+
+
+class RepairTrendSeriesSchema(BaseModel):
+    """Son 4 hafta veya son 4 ay (``buckets`` en eskiden yeniye sıralı)."""
+
+    period: Literal["weekly", "monthly"]
+    buckets: list[RepairTrendBucketSchema] = Field(default_factory=list)
+    total: int = 0
+    current_count: int = 0
+    previous_count: Optional[int] = None
+    change_percent: Optional[float] = None
+    direction: TrendDirection = "flat"
+
+
+class RepairTrendSchema(BaseModel):
+    weekly: RepairTrendSeriesSchema
+    monthly: RepairTrendSeriesSchema
+
+
 class RepairSummarySchema(BaseModel):
     total: int
     active: int
@@ -314,6 +353,9 @@ class RepairSummarySchema(BaseModel):
     by_garage_service: list[RepairSummaryGarageSchema] = Field(default_factory=list)
     # Arşiv sekmesindeki "En Çok Arıza Yapan 5 Makine" paneli.
     top_machines: list[RepairSummaryMachineSchema] = Field(default_factory=list)
+    # Arşiv sekmesindeki "Haftalık | Aylık arıza sayısı" bar kartı. Eski bir
+    # istemci/yanıt için boş bırakılabilir (kart bu durumda boş durum gösterir).
+    trend: Optional[RepairTrendSchema] = None
 
 
 class RepairMachineOptionSchema(BaseModel):

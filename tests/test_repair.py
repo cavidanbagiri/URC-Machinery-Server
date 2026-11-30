@@ -21,8 +21,10 @@ from repositories.repair_repository import (
     QUICK_OPEN_REPAIR_TYPE_NAME,
     REPAIR_STATUS_DEFINITIONS,
     REPAIR_STATUS_ORDER,
+    TREND_BUCKET_COUNT,
     UNASSIGNED_GARAGE_SERVICE_NAME,
     build_created_message,
+    build_fault_trend,
     build_garage_breakdown,
     build_quick_open_message,
     build_top_machines,
@@ -32,6 +34,7 @@ from repositories.repair_repository import (
     compute_repair_timing,
     count_available_equipment,
     suggest_exit_date,
+    trend_ranges,
 )
 from schemas.repair_schemas import (
     RepairCancelSchema,
@@ -887,6 +890,168 @@ class RepairTopMachinesTests(unittest.TestCase):
 
         source = getsource(RepairRepository.get_summary)
         self.assertIn('"top_machines": build_top_machines(items)', source)
+
+
+class RepairTrendTests(unittest.TestCase):
+    """Arşiv sekmesindeki "Haftalık | Aylık arıza sayısı" kartı."""
+
+    # 26.11.2026 — Perşembe; hafta 2026-W48 (23–29 Kasım).
+    TODAY = date(2026, 11, 26)
+
+    @staticmethod
+    def _record(entry_date, status="tamirde"):
+        return {"entry_date": entry_date, "status": status}
+
+    def test_weekly_ranges_span_five_mondays(self):
+        ranges = trend_ranges("weekly", TREND_BUCKET_COUNT, self.TODAY)
+
+        self.assertEqual(len(ranges), TREND_BUCKET_COUNT + 1)
+        self.assertEqual(ranges[-1]["start"], date(2026, 11, 23))
+        self.assertEqual(ranges[-1]["end"], date(2026, 11, 29))
+        self.assertEqual(ranges[0]["start"], date(2026, 10, 26))
+
+        starts = [row["start"] for row in ranges]
+        self.assertEqual([day.weekday() for day in starts], [0] * len(starts))
+        for earlier, later in zip(starts, starts[1:]):
+            self.assertEqual((later - earlier).days, 7)
+
+    def test_weekly_keys_use_iso_week(self):
+        ranges = trend_ranges("weekly", 1, self.TODAY)
+
+        self.assertEqual([row["key"] for row in ranges], ["2026-W47", "2026-W48"])
+
+    def test_monthly_ranges_cover_calendar_months(self):
+        ranges = trend_ranges("monthly", TREND_BUCKET_COUNT, self.TODAY)
+
+        self.assertEqual(
+            [row["key"] for row in ranges],
+            ["2026-07", "2026-08", "2026-09", "2026-10", "2026-11"],
+        )
+        self.assertEqual(ranges[-1]["start"], date(2026, 11, 1))
+        self.assertEqual(ranges[-1]["end"], date(2026, 11, 30))
+        self.assertEqual(ranges[-2]["end"], date(2026, 10, 31))
+
+    def test_monthly_ranges_cross_the_year(self):
+        ranges = trend_ranges("monthly", TREND_BUCKET_COUNT, date(2027, 2, 15))
+
+        self.assertEqual(ranges[0]["key"], "2026-10")
+        self.assertEqual(ranges[-1]["key"], "2027-02")
+        self.assertEqual(ranges[-1]["end"], date(2027, 2, 28))
+
+
+    def test_counts_follow_entry_date_and_skip_cancelled(self):
+        items = [
+            self._record(date(2026, 11, 24)),
+            self._record(date(2026, 11, 25), "tamamlandi"),
+            # İptal edilen kayıt arıza sayılmaz (tip/garaj dağılımıyla aynı).
+            self._record(date(2026, 11, 20), "iptal"),
+            self._record(date(2026, 11, 18)),
+            # Pencerenin dışında kalan kayıt hiçbir bara girmez.
+            self._record(date(2026, 9, 1)),
+        ]
+
+        series = build_fault_trend(items, "weekly", TREND_BUCKET_COUNT, self.TODAY)
+
+        self.assertEqual([row["count"] for row in series["buckets"]], [0, 0, 1, 2])
+        self.assertEqual(series["total"], 3)
+        self.assertEqual(series["current_count"], 2)
+        self.assertEqual(series["previous_count"], 1)
+        self.assertEqual(series["change_percent"], 100.0)
+        self.assertEqual(series["direction"], "up")
+
+    def test_increase_is_up_with_positive_percent(self):
+        items = [self._record(date(2026, 11, 17))] * 2 + [
+            self._record(date(2026, 11, 24))
+        ] * 3
+
+        latest = build_fault_trend(
+            items, "weekly", TREND_BUCKET_COUNT, self.TODAY
+        )["buckets"][-1]
+
+        self.assertEqual(latest["count"], 3)
+        self.assertEqual(latest["previous_count"], 2)
+        self.assertEqual(latest["change_percent"], 50.0)
+        self.assertEqual(latest["direction"], "up")
+
+    def test_decrease_is_down_with_negative_percent(self):
+        items = [self._record(date(2026, 11, 17))] * 4 + [
+            self._record(date(2026, 11, 24))
+        ]
+
+        latest = build_fault_trend(
+            items, "weekly", TREND_BUCKET_COUNT, self.TODAY
+        )["buckets"][-1]
+
+        self.assertEqual(latest["change_percent"], -75.0)
+        self.assertEqual(latest["direction"], "down")
+
+    def test_equal_counts_are_flat(self):
+        items = [self._record(date(2026, 11, 17)), self._record(date(2026, 11, 24))]
+
+        latest = build_fault_trend(
+            items, "weekly", TREND_BUCKET_COUNT, self.TODAY
+        )["buckets"][-1]
+
+        self.assertEqual(latest["change_percent"], 0.0)
+        self.assertEqual(latest["direction"], "flat")
+
+    def test_zero_previous_period_is_marked_new(self):
+        items = [self._record(date(2026, 11, 24))]
+
+        latest = build_fault_trend(
+            items, "weekly", TREND_BUCKET_COUNT, self.TODAY
+        )["buckets"][-1]
+
+        self.assertEqual(latest["count"], 1)
+        self.assertEqual(latest["previous_count"], 0)
+        self.assertIsNone(latest["change_percent"])
+        self.assertEqual(latest["direction"], "new")
+
+    def test_oldest_bar_compares_with_the_extra_period(self):
+        series = build_fault_trend([], "monthly", TREND_BUCKET_COUNT, self.TODAY)
+
+        first = series["buckets"][0]
+        self.assertEqual(first["key"], "2026-08")
+        self.assertEqual(first["previous_count"], 0)
+        self.assertEqual(first["direction"], "flat")
+
+    def test_current_flag_marks_only_the_latest_bucket(self):
+        series = build_fault_trend([], "weekly", TREND_BUCKET_COUNT, self.TODAY)
+
+        self.assertEqual(
+            [row["is_current"] for row in series["buckets"]],
+            [False, False, False, True],
+        )
+
+    def test_unknown_period_falls_back_to_weekly(self):
+        series = build_fault_trend([], "daily", TREND_BUCKET_COUNT, self.TODAY)
+
+        self.assertEqual(series["period"], "weekly")
+        self.assertEqual(len(series["buckets"]), TREND_BUCKET_COUNT)
+
+    def test_summary_schema_defaults_trend_to_none(self):
+        summary = RepairSummarySchema(
+            total=0,
+            active=0,
+            completed=0,
+            cancelled=0,
+            overdue=0,
+            due_soon=0,
+            completed_this_month=0,
+            by_status=[],
+            by_type=[],
+        )
+
+        self.assertIsNone(summary.trend)
+
+    def test_summary_response_includes_both_trend_series(self):
+        from inspect import getsource
+
+        from repositories.repair_repository import RepairRepository
+
+        source = getsource(RepairRepository.get_summary)
+        self.assertIn('"weekly": build_fault_trend(items, "weekly")', source)
+        self.assertIn('"monthly": build_fault_trend(items, "monthly")', source)
 
 
 class RepairArchiveNoteTests(unittest.TestCase):
