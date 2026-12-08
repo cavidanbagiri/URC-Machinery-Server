@@ -1,7 +1,9 @@
 # repositories/document_tracking_repository.py
 """Data access for the Evrak Takip Tablosu."""
 
-from typing import Any, Optional
+import re
+from datetime import date, timedelta
+from typing import Any, Iterable, Optional
 
 from fastapi import HTTPException
 from sqlalchemy import func, or_, select
@@ -25,6 +27,86 @@ from schemas.document_tracking_schemas import DocumentTrackingUpdateSchema
 
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 100
+
+#: Dashboard'un **Evrak Süreleri** kartında izlenen tarih alanları — karttaki
+#: sırayla: Zorunlu Trafik Sigortası, Muayene (Тех.осмотр), Kısmi Teknik Muayene
+#: (ЧТО), Tam Teknik Muayene (ПТО), Metan Gazı Kontrolü, Kaldırma Ekipmanları
+#: Sigortası (ОПО). Kasko, Yolcu Taşıma Lisansı ve Lizing bu kartta izlenmez.
+EXPIRING_DOCUMENT_FIELDS = (
+    "compulsory_traffic_insurance_date",
+    "inspection_end_date",
+    "partial_technical_inspection_date",
+    "full_technical_inspection_date",
+    "equipment_control_date",
+    "hazardous_production_facility_date",
+)
+
+#: "Az kalan" tanımı: bugünden itibaren bu kadar gün içinde dolan tarih.
+#: Evrak Takip tablosundaki amber renk kuralıyla aynıdır (30 gün).
+DEFAULT_SOON_DAYS = 30
+MAX_SOON_DAYS = 365
+
+#: Bir evrak türü için kartın tooltip'ine konan makine örneği sayısı.
+DEFAULT_FIELD_MACHINE_LIMIT = 5
+MAX_FIELD_MACHINE_LIMIT = 20
+
+# COM / IJ / JD önekli (motor saatli) makineler Evrak Takip tablosunda
+# gizlenir (frontend `utils/documentTracking.js` →
+# `HIDDEN_IDENTIFICATION_PREFIXES`). Kart, tablodaki satır sayısıyla uyuşsun
+# diye aynı kümeyi sayar. Önekten sonra harf gelmemesi şartı: "COM-12" /
+# "IJ 7" / "JD8" elenir, "COMBI-1" / "IJX-2" elenmez.
+_HIDDEN_IDENTIFICATION_PATTERN = re.compile(r"^(COM|IJ|JD)(?![A-Z])")
+
+
+def is_hidden_identification_no(value: Optional[str]) -> bool:
+    """Evrak takip görünümünde gizlenen (COM / IJ / JD) makine mi?"""
+
+    if value is None:
+        return False
+    return bool(_HIDDEN_IDENTIFICATION_PATTERN.match(str(value).strip().upper()))
+
+
+def build_expiry_item(
+    field: str,
+    rows: Iterable[Any],
+    *,
+    today: date,
+    limit: int,
+) -> dict[str, Any]:
+    """Bir tarih alanı için süresi geçen / yakında dolacak sayıları üretir.
+
+    ``rows`` alanın tarihi bugünden itibaren ``soon_days`` içinde dolan (veya
+    zaten geçmiş) makinelerdir; sorgu tarihe göre **artan** sıralı gelir, bu
+    yüzden ilk ``limit`` satır en acil olanlardır. ``days_left`` negatifse
+    tarih geçmiştir.
+    """
+
+    usable = [
+        row
+        for row in rows
+        if not is_hidden_identification_no(row.identification_no)
+    ]
+    expired = sum(1 for row in usable if row.due_date < today)
+
+    machines = [
+        {
+            "machine_id": row.id,
+            "identification_no": row.identification_no,
+            "plate_no": row.plate_no,
+            "territory_name": row.territory_name,
+            "due_date": row.due_date,
+            "days_left": (row.due_date - today).days,
+        }
+        for row in usable[:limit]
+    ]
+
+    return {
+        "field": field,
+        "expired": expired,
+        "soon": len(usable) - expired,
+        "machines": machines,
+    }
+
 
 
 class DocumentTrackingRepository:
@@ -202,6 +284,103 @@ class DocumentTrackingRepository:
             "limit": limit,
             "offset": offset,
             "items": [self._row_to_item(row) for row in result.all()],
+        }
+
+    async def expiry_summary(
+        self,
+        *,
+        soon_days: int = DEFAULT_SOON_DAYS,
+        limit_per_field: int = DEFAULT_FIELD_MACHINE_LIMIT,
+        today: Optional[date] = None,
+    ) -> dict[str, Any]:
+        """Süresi geçen / yakında dolacak evrakların tür bazlı özeti.
+
+        Dashboard'un **Evrak Süreleri** kartını besler. Her alan için tarihi
+        bugünden önce (**expired**) ve önümüzdeki ``soon_days`` gün içinde
+        (**soon**) dolan makine sayıları döner; ayrıca en acil
+        ``limit_per_field`` makine örneği verilir (kartın tooltip'i için).
+
+        Tarihi girilmemiş makineler sayılmaz (``IS NOT NULL``), hurda makineler
+        ve tabloda gizlenen COM / IJ / JD önekli makineler elenir; böylece
+        kartın sayıları Evrak Takip tablosundaki satırlarla uyuşur.
+        """
+
+        if soon_days < 1:
+            soon_days = DEFAULT_SOON_DAYS
+        if soon_days > MAX_SOON_DAYS:
+            soon_days = MAX_SOON_DAYS
+        if limit_per_field < 1:
+            limit_per_field = DEFAULT_FIELD_MACHINE_LIMIT
+        if limit_per_field > MAX_FIELD_MACHINE_LIMIT:
+            limit_per_field = MAX_FIELD_MACHINE_LIMIT
+
+        today = today or date.today()
+        deadline = today + timedelta(days=soon_days)
+
+        items: list[dict[str, Any]] = []
+        for field in EXPIRING_DOCUMENT_FIELDS:
+            column = getattr(MachineDocumentTrackingModel, field)
+            result = await self.db.execute(
+                select(
+                    AllMachineModel.id,
+                    AllMachineModel.identification_no,
+                    AllMachineModel.plate_no,
+                    TerritoryModel.name.label("territory_name"),
+                    column.label("due_date"),
+                )
+                .select_from(AllMachineModel)
+                .join(
+                    MachineDocumentTrackingModel,
+                    MachineDocumentTrackingModel.machine_id == AllMachineModel.id,
+                )
+                .outerjoin(
+                    TerritoryModel,
+                    AllMachineModel.territory_id == TerritoryModel.id,
+                )
+                .where(
+                    column.is_not(None),
+                    column <= deadline,
+                    exclude_scrap_machines(),
+                )
+                .order_by(column.asc(), AllMachineModel.id.asc())
+            )
+
+            # Tarihi hiç girilmemiş bir tür, "süresi geçen yok" gibi yeşil
+            # görünmesin: kart `tracked == 0` ise "Tarih girilmedi" yazar.
+            tracked = int(
+                (
+                    await self.db.scalar(
+                        select(func.count(AllMachineModel.id))
+                        .select_from(AllMachineModel)
+                        .join(
+                            MachineDocumentTrackingModel,
+                            MachineDocumentTrackingModel.machine_id
+                            == AllMachineModel.id,
+                        )
+                        .where(
+                            column.is_not(None),
+                            exclude_scrap_machines(),
+                        )
+                    )
+                )
+                or 0
+            )
+
+            item = build_expiry_item(
+                field,
+                result.all(),
+                today=today,
+                limit=limit_per_field,
+            )
+            item["tracked"] = tracked
+            items.append(item)
+
+        return {
+            "today": today,
+            "soon_days": soon_days,
+            "total_expired": sum(item["expired"] for item in items),
+            "total_soon": sum(item["soon"] for item in items),
+            "items": items,
         }
 
     async def upsert(

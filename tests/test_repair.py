@@ -510,6 +510,25 @@ class RepairArchiveTests(unittest.TestCase):
         # Arşiv kendi sıralamasını kullanır: en son kapanan kayıt üstte.
         self.assertIn("RepairRecordModel.exit_date.desc().nullslast()", source)
 
+    def test_status_filter_applies_on_top_of_the_archive(self):
+        """Dashboard kartı arşivi ``status=tamamlandi`` ile daraltır.
+
+        ``GET /repair/fetch_repairs?archived=true&status=tamamlandi&limit=5``
+        (``RecentDailyFaults``) iki koşulu birlikte gönderir: ``status`` eşitliği
+        **önce** eklenir, arşiv dalı ``status <> 'tamirde'`` koşulunu sonra
+        ekler. Böylece arşivdeki iptal edilmiş kayıtlar listeye girmez ve
+        sıralama arşiv dalından (``exit_date DESC NULLS LAST``) gelir.
+        """
+
+        from inspect import getsource
+
+        from repositories.repair_repository import RepairRepository
+
+        source = getsource(RepairRepository._fetch_items)
+        self.assertIn("if status:", source)
+        self.assertIn("RepairRecordModel.status == status", source)
+        self.assertLess(source.index("if status:"), source.index("if archive:"))
+
 
 class CarStatusLookupTests(unittest.TestCase):
     """The repair status row is renamed by hand, so the lookup must be tolerant.
