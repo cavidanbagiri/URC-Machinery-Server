@@ -22,7 +22,9 @@ Besides the fuel ledger the overview joins:
   ledger points at ``machine_rentals`` instead of ``all_machines`` and is served
   by ``repositories/rental_fuel_log_repository.py`` for the *Kiralık* tab.
 * ``fetch_daily_distribution`` - the dashboard's **Mazot Dağılımı** chart: the
-  last 7 days with one grouped bar per day (SRU, DCU and the rented fleet).
+  last 7 days with one grouped bar per day (SRU, DCU, SRU kiralık, DCU kiralık;
+  the rented ledger is split by the rental's ``site_name`` so the two project
+  sites stay comparable).
 """
 
 from collections import defaultdict
@@ -47,8 +49,12 @@ from models.machines_model import (
 from models.maintenance_model import MachineMaintenanceSettingModel
 from models.meter_log_model import MachineMeterLogModel
 from models.rental_fuel_log_model import MachineRentalFuelLogModel
+from models.rental_machine_model import MachineRentalModel
 from models.user_model import UserModel
-from repositories.car_status_lookup import exclude_scrap_machines
+from repositories.car_status_lookup import (
+    exclude_scrap_machines,
+    normalize_status_name,
+)
 from repositories.fuel_log_window import (
     DEFAULT_EDIT_WINDOW_DAYS,
     resolve_edit_window,
@@ -204,34 +210,85 @@ class FuelLogRepository:
         return None
 
     @staticmethod
+    def _rental_site_bucket(site_name: Optional[str]) -> Optional[str]:
+        """Map a rental ``site_name`` onto a chart series (``"sru"`` / ``"dcu"``).
+
+        The rental site is free text, so - unlike the fleet's ``territories.name``
+        - it is matched by its folded **prefix** (the same folding as the
+        dashboard's *Ekipman Tipi × Şantiye* tables): ``"SRU"``,
+        ``"sru şantiyesi"`` and ``"SRU-2"`` all count as SRU.  ``None`` means the
+        liters cannot be attributed to either project site; they are reported
+        separately as ``other_rental_liters`` instead of being dropped.
+        """
+
+        folded = "".join(
+            char for char in normalize_status_name(site_name) if char.isalnum()
+        )
+        if not folded:
+            return None
+
+        for bucket, territory_name in (
+            ("sru", SRU_TERRITORY_NAME),
+            ("dcu", DCU_TERRITORY_NAME),
+        ):
+            if folded.startswith(territory_name.strip().casefold()):
+                return bucket
+
+        return None
+
+    @staticmethod
     def _build_distribution(
         start_date: date,
         end_date: date,
         sru_by_day: dict[date, float],
         dcu_by_day: dict[date, float],
-        rental_by_day: dict[date, float],
+        sru_rental_by_day: Optional[dict[date, float]] = None,
+        dcu_rental_by_day: Optional[dict[date, float]] = None,
+        other_rental_by_day: Optional[dict[date, float]] = None,
     ) -> dict:
         """Assemble one item per calendar day for the dashboard diesel chart.
+
+        Four plotted series: the fleet's SRU / DCU liters plus the diesel handed
+        to **rented** equipment working at each site (``sru_rental_liters`` /
+        ``dcu_rental_liters``).  Rentals whose ``site_name`` matches neither site
+        land in ``other_rental_liters``; they still count in ``rental_liters``
+        and ``total_liters``, so the totals never lose diesel.
 
         Days without any row are kept (with zeros) so the bar groups always line
         up with the requested window instead of collapsing to the days that
         happen to have data.
         """
 
+        sru_rental_by_day = sru_rental_by_day or {}
+        dcu_rental_by_day = dcu_rental_by_day or {}
+        other_rental_by_day = other_rental_by_day or {}
+
         items: list[dict] = []
-        totals = {"sru": 0.0, "dcu": 0.0, "rental": 0.0}
+        totals = {
+            "sru": 0.0,
+            "dcu": 0.0,
+            "sru_rental": 0.0,
+            "dcu_rental": 0.0,
+            "other_rental": 0.0,
+        }
 
         day = start_date
         while day <= end_date:
             sru = round(float(sru_by_day.get(day) or 0), 2)
             dcu = round(float(dcu_by_day.get(day) or 0), 2)
-            rental = round(float(rental_by_day.get(day) or 0), 2)
+            sru_rental = round(float(sru_rental_by_day.get(day) or 0), 2)
+            dcu_rental = round(float(dcu_rental_by_day.get(day) or 0), 2)
+            other_rental = round(float(other_rental_by_day.get(day) or 0), 2)
+            rental = round(sru_rental + dcu_rental + other_rental, 2)
 
             items.append(
                 {
                     "fuel_date": day,
                     "sru_liters": sru,
                     "dcu_liters": dcu,
+                    "sru_rental_liters": sru_rental,
+                    "dcu_rental_liters": dcu_rental,
+                    "other_rental_liters": other_rental,
                     "rental_liters": rental,
                     "total_liters": round(sru + dcu + rental, 2),
                 }
@@ -239,8 +296,14 @@ class FuelLogRepository:
 
             totals["sru"] += sru
             totals["dcu"] += dcu
-            totals["rental"] += rental
+            totals["sru_rental"] += sru_rental
+            totals["dcu_rental"] += dcu_rental
+            totals["other_rental"] += other_rental
             day += timedelta(days=1)
+
+        rental_total = (
+            totals["sru_rental"] + totals["dcu_rental"] + totals["other_rental"]
+        )
 
         return {
             "start_date": start_date,
@@ -248,11 +311,11 @@ class FuelLogRepository:
             "days": len(items),
             "sru_total": round(totals["sru"], 2),
             "dcu_total": round(totals["dcu"], 2),
-            "rental_total": round(totals["rental"], 2),
-            "total": round(
-                totals["sru"] + totals["dcu"] + totals["rental"],
-                2,
-            ),
+            "sru_rental_total": round(totals["sru_rental"], 2),
+            "dcu_rental_total": round(totals["dcu_rental"], 2),
+            "other_rental_total": round(totals["other_rental"], 2),
+            "rental_total": round(rental_total, 2),
+            "total": round(totals["sru"] + totals["dcu"] + rental_total, 2),
             "items": items,
         }
 
@@ -622,13 +685,17 @@ class FuelLogRepository:
         days: int = DEFAULT_DISTRIBUTION_DAYS,
         end_date: Optional[date] = None,
     ) -> dict:
-        """Daily diesel liters of SRU, DCU and the rented fleet.
+        """Daily diesel liters per site, split into fleet and rented machines.
 
         Used by the dashboard's **Mazot Dağılımı** chart: one bar group per day,
-        three series.  SRU / DCU liters come from ``machine_fuel_logs`` joined
-        with the machine's territory (scrapped machines are excluded, exactly
-        like the page's summary boxes) and the rental series comes from the
-        separate rented-machine ledger (``machine_rental_fuel_logs``).
+        four series (SRU, DCU, SRU kiralık, DCU kiralık).  Fleet liters come from
+        ``machine_fuel_logs`` joined with the machine's territory (scrapped
+        machines are excluded, exactly like the page's summary boxes).  Rented
+        liters come from the separate rented-machine ledger
+        (``machine_rental_fuel_logs``) and are split by the agreement's free-text
+        ``site_name`` via :meth:`_rental_site_bucket`, so a rental at SRU is
+        comparable with the fleet's SRU column instead of hiding inside one
+        combined "Kiralık" bar.
         """
 
         end = end_date or date.today()
@@ -678,30 +745,54 @@ class FuelLogRepository:
             elif bucket == "dcu":
                 dcu_by_day[row.fuel_date] += float(row.liters or 0)
 
-        # Kiralık sekmesi: diesel we handed to rented equipment.
+        # Kiralık sekmesi: diesel we handed to rented equipment, grouped by the
+        # agreement's site so each project site gets its own rented series.
         rental_query = (
             select(
                 MachineRentalFuelLogModel.fuel_date.label("fuel_date"),
+                MachineRentalModel.site_name.label("site_name"),
                 func.sum(MachineRentalFuelLogModel.liters).label("liters"),
+            )
+            .join(
+                MachineRentalModel,
+                MachineRentalModel.id == MachineRentalFuelLogModel.rental_id,
             )
             .where(
                 MachineRentalFuelLogModel.fuel_date >= start,
                 MachineRentalFuelLogModel.fuel_date <= end,
             )
-            .group_by(MachineRentalFuelLogModel.fuel_date)
+            .group_by(
+                MachineRentalFuelLogModel.fuel_date,
+                MachineRentalModel.site_name,
+            )
         )
 
         rental_result = await self.db.execute(rental_query)
-        rental_by_day: dict[date, float] = {
-            row.fuel_date: float(row.liters or 0) for row in rental_result.all()
-        }
+
+        sru_rental_by_day: dict[date, float] = defaultdict(float)
+        dcu_rental_by_day: dict[date, float] = defaultdict(float)
+        other_rental_by_day: dict[date, float] = defaultdict(float)
+
+        for row in rental_result.all():
+            amount = float(row.liters or 0)
+            bucket = self._rental_site_bucket(row.site_name)
+            if bucket == "sru":
+                sru_rental_by_day[row.fuel_date] += amount
+            elif bucket == "dcu":
+                dcu_rental_by_day[row.fuel_date] += amount
+            else:
+                # Sites that are not SRU / DCU (Ofis, Ambarlar, renamed sites)
+                # keep their liters instead of silently losing them.
+                other_rental_by_day[row.fuel_date] += amount
 
         return self._build_distribution(
             start,
             end,
             sru_by_day,
             dcu_by_day,
-            rental_by_day,
+            sru_rental_by_day,
+            dcu_rental_by_day,
+            other_rental_by_day,
         )
 
     async def _attach_consumption(self, machines_by_id: dict[int, dict]) -> None:

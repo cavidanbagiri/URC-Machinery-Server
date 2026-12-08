@@ -335,7 +335,7 @@ class FuelLogPeriodTests(unittest.TestCase):
 
 
 class FuelLogDistributionTests(unittest.TestCase):
-    """Dashboard **Mazot Dağılımı** chart (SRU / DCU / kiralık, son 7 gün)."""
+    """Dashboard **Mazot Dağılımı** chart (SRU / DCU + kiralık, son 7 gün)."""
 
     def test_territory_bucket_matches_names_case_insensitively(self):
         self.assertEqual(FuelLogRepository._territory_bucket("SRU"), "sru")
@@ -344,6 +344,24 @@ class FuelLogDistributionTests(unittest.TestCase):
         self.assertIsNone(FuelLogRepository._territory_bucket("Ofis"))
         self.assertIsNone(FuelLogRepository._territory_bucket(None))
         self.assertIsNone(FuelLogRepository._territory_bucket("   "))
+
+    def test_rental_site_bucket_matches_free_text_sites_by_prefix(self):
+        # Kiralık ``site_name`` serbest metindir: önek eşleşmesi kullanılır.
+        self.assertEqual(FuelLogRepository._rental_site_bucket("SRU"), "sru")
+        self.assertEqual(FuelLogRepository._rental_site_bucket(" sru "), "sru")
+        self.assertEqual(
+            FuelLogRepository._rental_site_bucket("SRU Şantiyesi"), "sru"
+        )
+        self.assertEqual(FuelLogRepository._rental_site_bucket("SRU-2"), "sru")
+        self.assertEqual(FuelLogRepository._rental_site_bucket("Dcu"), "dcu")
+        self.assertEqual(
+            FuelLogRepository._rental_site_bucket("DCU Şantiyesi"), "dcu"
+        )
+        # SRU / DCU olmayan şantiyeler ayrı toplanır, kaybolmaz.
+        self.assertIsNone(FuelLogRepository._rental_site_bucket("Ofis"))
+        self.assertIsNone(FuelLogRepository._rental_site_bucket("Garaj-Ambar"))
+        self.assertIsNone(FuelLogRepository._rental_site_bucket(None))
+        self.assertIsNone(FuelLogRepository._rental_site_bucket("   "))
 
     def test_build_distribution_keeps_every_day_of_the_window(self):
         start = date(2026, 11, 16)
@@ -354,7 +372,9 @@ class FuelLogDistributionTests(unittest.TestCase):
             end,
             sru_by_day={date(2026, 11, 17): 120.5, date(2026, 11, 22): 80},
             dcu_by_day={date(2026, 11, 17): 40},
-            rental_by_day={date(2026, 11, 20): 25.25},
+            sru_rental_by_day={date(2026, 11, 20): 25.25},
+            dcu_rental_by_day={date(2026, 11, 20): 10},
+            other_rental_by_day={date(2026, 11, 20): 5},
         )
 
         self.assertEqual(series["start_date"], start)
@@ -365,6 +385,8 @@ class FuelLogDistributionTests(unittest.TestCase):
         # Days without rows come back as zeros, not missing bar groups.
         self.assertEqual(series["items"][0]["fuel_date"], start)
         self.assertEqual(series["items"][0]["sru_liters"], 0)
+        self.assertEqual(series["items"][0]["sru_rental_liters"], 0)
+        self.assertEqual(series["items"][0]["dcu_rental_liters"], 0)
         self.assertEqual(series["items"][0]["total_liters"], 0)
 
         second = series["items"][1]
@@ -374,7 +396,14 @@ class FuelLogDistributionTests(unittest.TestCase):
         self.assertEqual(second["rental_liters"], 0)
         self.assertEqual(second["total_liters"], 160.5)
 
-        self.assertEqual(series["items"][4]["rental_liters"], 25.25)
+        # Kiralık litreler şantiyeye göre iki seriye ayrılır; SRU/DCU dışı
+        # şantiyeler ``other_rental_liters`` altında korunur.
+        rental_day = series["items"][4]
+        self.assertEqual(rental_day["sru_rental_liters"], 25.25)
+        self.assertEqual(rental_day["dcu_rental_liters"], 10)
+        self.assertEqual(rental_day["other_rental_liters"], 5)
+        self.assertEqual(rental_day["rental_liters"], 40.25)
+        self.assertEqual(rental_day["total_liters"], 40.25)
 
     def test_build_distribution_totals(self):
         series = FuelLogRepository._build_distribution(
@@ -382,18 +411,21 @@ class FuelLogDistributionTests(unittest.TestCase):
             date(2026, 11, 22),
             sru_by_day={date(2026, 11, 20): 10, date(2026, 11, 21): 5},
             dcu_by_day={date(2026, 11, 22): 7},
-            rental_by_day={date(2026, 11, 21): 3},
+            sru_rental_by_day={date(2026, 11, 21): 3},
+            dcu_rental_by_day={date(2026, 11, 22): 2},
         )
 
         self.assertEqual(series["sru_total"], 15)
         self.assertEqual(series["dcu_total"], 7)
-        self.assertEqual(series["rental_total"], 3)
-        self.assertEqual(series["total"], 25)
+        self.assertEqual(series["sru_rental_total"], 3)
+        self.assertEqual(series["dcu_rental_total"], 2)
+        self.assertEqual(series["other_rental_total"], 0)
+        self.assertEqual(series["rental_total"], 5)
+        self.assertEqual(series["total"], 27)
         # A single day window still yields exactly one bar group.
         single = FuelLogRepository._build_distribution(
             date(2026, 11, 22),
             date(2026, 11, 22),
-            {},
             {},
             {},
         )
@@ -409,11 +441,17 @@ class FuelLogDistributionTests(unittest.TestCase):
 
         self.assertEqual(schema.total, 0)
         self.assertEqual(schema.rental_total, 0)
+        self.assertEqual(schema.sru_rental_total, 0)
+        self.assertEqual(schema.dcu_rental_total, 0)
+        self.assertEqual(schema.other_rental_total, 0)
         self.assertEqual(schema.items, [])
 
         day = FuelDistributionDaySchema(fuel_date=date(2026, 11, 16))
         self.assertEqual(day.sru_liters, 0)
         self.assertEqual(day.dcu_liters, 0)
+        self.assertEqual(day.sru_rental_liters, 0)
+        self.assertEqual(day.dcu_rental_liters, 0)
+        self.assertEqual(day.other_rental_liters, 0)
         self.assertEqual(day.rental_liters, 0)
         self.assertEqual(day.total_liters, 0)
 

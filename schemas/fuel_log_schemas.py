@@ -301,14 +301,20 @@ class FuelDistributionDaySchema(BaseModel):
     """One bar group of the dashboard's diesel chart (one calendar day).
 
     ``sru_liters`` / ``dcu_liters`` come from ``machine_fuel_logs`` joined with
-    the machine's territory; ``rental_liters`` is the diesel handed to **rented**
-    equipment (``machine_rental_fuel_logs``).  Days without a row are returned
-    with zeros so the chart always has one group per day.
+    the machine's territory; ``sru_rental_liters`` / ``dcu_rental_liters`` are the
+    diesel handed to **rented** equipment whose agreement's ``site_name`` matches
+    SRU / DCU (``machine_rental_fuel_logs`` + ``machine_rentals``).
+    ``other_rental_liters`` collects rentals of any other site, while
+    ``rental_liters`` is their sum (kept for API compatibility).  Days without a
+    row are returned with zeros so the chart always has one group per day.
     """
 
     fuel_date: date
     sru_liters: float = 0
     dcu_liters: float = 0
+    sru_rental_liters: float = 0
+    dcu_rental_liters: float = 0
+    other_rental_liters: float = 0
     rental_liters: float = 0
     total_liters: float = 0
 
@@ -320,9 +326,13 @@ class FuelDistributionSchema(BaseModel):
     end_date: date
     days: int
 
-    #: Window totals of the three series and their sum.
+    #: Window totals of the plotted series, the rental breakdown and their sum.
     sru_total: float = 0
     dcu_total: float = 0
+    sru_rental_total: float = 0
+    dcu_rental_total: float = 0
+    #: Rentals that belong to neither SRU nor DCU (kept in ``rental_total``).
+    other_rental_total: float = 0
     rental_total: float = 0
     total: float = 0
 

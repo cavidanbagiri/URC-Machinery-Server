@@ -84,7 +84,7 @@ async def fetch_fuel_distribution(
         description="Last day of the window; defaults to today.",
     ),
 ):
-    """Dashboard **Mazot Dağılımı** chart: SRU / DCU / kiralık per day.
+    """Dashboard **Mazot Dağılımı** chart: SRU / DCU / SRU kiralık / DCU kiralık.
 
     One item per calendar day (days without rows come back as zeros) so the
     grouped bar chart always has ``days`` bar groups.
