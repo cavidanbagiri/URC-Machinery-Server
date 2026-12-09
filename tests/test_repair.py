@@ -33,6 +33,7 @@ from repositories.repair_repository import (
     compute_active_ratio,
     compute_repair_timing,
     count_available_equipment,
+    sort_repair_items,
     suggest_exit_date,
     trend_ranges,
 )
@@ -105,6 +106,90 @@ class RepairTimingTests(unittest.TestCase):
         self.assertEqual(result["duration_days"], 19)
         self.assertIsNone(result["days_remaining"])
         self.assertFalse(result["is_overdue"])
+
+
+class RepairOrderTests(unittest.TestCase):
+    """`sort_by=remaining` — dashboard'un "Arızadan Çıkacak Makineler" kartı."""
+
+    @staticmethod
+    def _item(item_id: int, days_remaining, duration_days: int) -> dict:
+        """`sort_repair_items` sonucunu okuyabilmek için asgari satır şekli."""
+
+        return {
+            "id": item_id,
+            "days_remaining": days_remaining,
+            "duration_days": duration_days,
+        }
+
+    def test_default_keeps_the_sql_order(self):
+        items = [self._item(1, None, 2), self._item(2, 7, 3)]
+
+        sorted_items = sort_repair_items(items)
+
+        self.assertEqual([item["id"] for item in sorted_items], [1, 2])
+
+    def test_overdue_comes_first_then_the_closest_deadline(self):
+        items = [
+            self._item(1, None, 12),
+            self._item(2, 2, 4),
+            self._item(3, -3, 9),
+            self._item(4, 0, 5),
+        ]
+
+        sorted_items = sort_repair_items(
+            items, sort_by="remaining", sort_order="asc"
+        )
+
+        # Geciken → bugün → yaklaşan → tarihi girilmemiş.
+        self.assertEqual(
+            [item["days_remaining"] for item in sorted_items], [-3, 0, 2, None]
+        )
+        self.assertEqual([item["id"] for item in sorted_items], [3, 4, 2, 1])
+
+    def test_descending_order_still_keeps_undated_rows_at_the_end(self):
+        items = [self._item(1, None, 2), self._item(2, -1, 3), self._item(3, 6, 4)]
+
+        sorted_items = sort_repair_items(
+            items, sort_by="remaining", sort_order="desc"
+        )
+
+        self.assertEqual([item["id"] for item in sorted_items], [3, 2, 1])
+
+    def test_same_deadline_prefers_the_longer_repair(self):
+        items = [self._item(1, 3, 5), self._item(2, 3, 20)]
+
+        sorted_items = sort_repair_items(
+            items, sort_by="remaining", sort_order="asc"
+        )
+
+        self.assertEqual([item["id"] for item in sorted_items], [2, 1])
+
+    def test_placeholder_entry_duration_does_not_win_the_tie(self):
+        """`entry_date = 0001-01-01` satırları makul süreyle sıralanmaz."""
+
+        items = [self._item(1, None, 739958), self._item(2, None, 3)]
+
+        sorted_items = sort_repair_items(
+            items, sort_by="remaining", sort_order="asc"
+        )
+
+        self.assertEqual([item["id"] for item in sorted_items], [2, 1])
+
+    def test_four_machines_scenario_keeps_undated_machine_listed(self):
+        """Süresi geçen + az kalan + tarihi girilmemiş makine birlikte listelenir."""
+
+        items = [
+            self._item(1, 2, 4),  # tamirden çıkmasına 2 gün kaldı
+            self._item(2, None, 8),  # tarih verilmemiş
+            self._item(3, -3, 6),  # 3 gün gecikti
+            self._item(4, None, 1),  # tarih verilmemiş (daha yeni)
+        ]
+
+        sorted_items = sort_repair_items(
+            items, sort_by="remaining", sort_order="asc"
+        )
+
+        self.assertEqual([item["id"] for item in sorted_items], [3, 1, 2, 4])
 
 
 class RepairEstimateTests(unittest.TestCase):

@@ -8,6 +8,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 RepairStatusCode = Literal["tamirde", "tamamlandi", "iptal"]
 
+# List sorting. ``remaining`` orders the repairs by their estimated exit date:
+# the most overdue first, then the closest deadline; records without an
+# estimated exit date always stay at the end (both directions). The dashboard's
+# "Arızadan Çıkacak Makineler" card uses it to pick the most urgent five.
+RepairSortField = Literal["remaining"]
+RepairSortOrder = Literal["asc", "desc"]
+
 
 def _clean_optional_text(value: Optional[str]) -> Optional[str]:
     if value is None:

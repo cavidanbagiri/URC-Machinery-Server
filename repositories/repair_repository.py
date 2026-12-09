@@ -103,6 +103,60 @@ def compute_repair_timing(
     }
 
 
+# Eski kayıtlarda `entry_date` yer tutucu olabiliyor (``0001-01-01``); bu tür
+# satırlarda hesaplanan `duration_days` yüz binlerce güne çıkar. Eşit kalan
+# sürelerde sıralamayı bozmasın diye makul olmayan değerler sıfır sayılır.
+MAX_PLAUSIBLE_REPAIR_DURATION_DAYS = 365 * 30
+
+
+def _plausible_duration(item: dict[str, Any]) -> int:
+    days = item.get("duration_days") or 0
+    if days < 0 or days > MAX_PLAUSIBLE_REPAIR_DURATION_DAYS:
+        return 0
+    return days
+
+
+def _remaining_tie_breaker(item: dict[str, Any]) -> tuple[int, int]:
+    """Same deadline → the machine that has been waiting longest goes first."""
+
+    return (-_plausible_duration(item), item.get("id") or 0)
+
+
+def sort_repair_items(
+    items: list[dict[str, Any]],
+    *,
+    sort_by: Optional[str] = None,
+    sort_order: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Sort repair rows in place and return the same list.
+
+    The default keeps the SQL order (active repairs first, newest entry date on
+    top). ``sort_by="remaining"`` orders the rows by ``days_remaining`` instead:
+    negative values (overdue) come first, then the deadlines closest to today,
+    so the card shows "en önce gecikenler, sonra az kalanlar". Rows without an
+    estimated exit date (``days_remaining is None``) are not computable, so they
+    always stay at the end — in both directions — ordered by the time they have
+    already spent in repair.
+    """
+
+    if sort_by != "remaining":
+        return items
+
+    dated = [item for item in items if item.get("days_remaining") is not None]
+    undated = [item for item in items if item.get("days_remaining") is None]
+
+    # Python's sort is stable: the first pass orders the ties, the second pass
+    # orders by the remaining value without disturbing the tie-breakers.
+    dated.sort(key=_remaining_tie_breaker)
+    dated.sort(
+        key=lambda item: item["days_remaining"], reverse=sort_order == "desc"
+    )
+    undated.sort(key=_remaining_tie_breaker)
+
+    items[:] = [*dated, *undated]
+    return items
+
+
 def format_date_tr(value: Optional[date]) -> str:
     return value.strftime("%d.%m.%Y") if value else "—"
 
@@ -776,6 +830,8 @@ class RepairRepository:
         notes: Optional[str] = None,
         exit_date_from: Optional[date] = None,
         exit_date_to: Optional[date] = None,
+        sort_by: Optional[str] = None,
+        sort_order: Optional[str] = None,
         active_only: bool = True,
         archive: bool = False,
     ) -> list[dict[str, Any]]:
@@ -886,7 +942,10 @@ class RepairRepository:
                 and item["days_remaining"] is not None
                 and 0 <= item["days_remaining"] <= 3
             ]
-        return items
+        # ``sort_by=remaining`` (dashboard card): gecikenler → az kalanlar →
+        # tahmini çıkış tarihi girilmemiş olanlar. Sıralama burada, yani
+        # filtreden **sonra** yapılır; `fetch_paginated` dilimi bu sırayı korur.
+        return sort_repair_items(items, sort_by=sort_by, sort_order=sort_order)
 
     async def fetch_paginated(
         self,
@@ -910,6 +969,8 @@ class RepairRepository:
         notes: Optional[str] = None,
         exit_date_from: Optional[date] = None,
         exit_date_to: Optional[date] = None,
+        sort_by: Optional[str] = None,
+        sort_order: Optional[str] = None,
         archive: bool = False,
     ) -> dict[str, Any]:
         if limit < 1:
@@ -937,6 +998,8 @@ class RepairRepository:
             notes=notes,
             exit_date_from=exit_date_from,
             exit_date_to=exit_date_to,
+            sort_by=sort_by,
+            sort_order=sort_order,
             archive=archive,
         )
         return {

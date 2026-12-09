@@ -34,6 +34,8 @@ from schemas.repair_schemas import (
     RepairNoteCreateSchema,
     RepairNoteUpdateSchema,
     RepairReopenSchema,
+    RepairSortField,
+    RepairSortOrder,
     RepairStatusCode,
     RepairSummarySchema,
     RepairTypeItemSchema,
@@ -75,6 +77,11 @@ async def fetch_repairs(
     notes: Optional[str] = Query(None, max_length=255),
     exit_date_from: Optional[date] = Query(None),
     exit_date_to: Optional[date] = Query(None),
+    # ``sort_by=remaining`` orders the list by the estimated exit date —
+    # gecikenler → az kalanlar → tarihi girilmemişler. Dashboard'un
+    # "Arızadan Çıkacak Makineler" kartı ilk `limit` satırı bununla seçer.
+    sort_by: Optional[RepairSortField] = Query(None),
+    sort_order: Optional[RepairSortOrder] = Query(None),
 ):
     try:
         return await RepairRepository(db).fetch_paginated(
@@ -97,6 +104,8 @@ async def fetch_repairs(
             notes=notes,
             exit_date_from=exit_date_from,
             exit_date_to=exit_date_to,
+            sort_by=sort_by,
+            sort_order=sort_order,
             archive=bool(archived),
         )
     except HTTPException:
