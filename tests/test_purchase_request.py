@@ -22,6 +22,7 @@ from repositories.purchase_request_repository import (
     build_search_pattern,
     clamp_pagination,
     machine_label,
+    spare_part_order,
     validate_status_filter,
 )
 from schemas.purchase_request_schemas import (
@@ -326,6 +327,69 @@ class ColumnFilterParamTests(unittest.TestCase):
                     self.assertIn(filter_name, params)
                     # FastAPI wraps the default in Query(...)
                     default = params[filter_name].default
+                    self.assertIsNone(getattr(default, "default", default))
+
+
+class SparePartSortParamTests(unittest.TestCase):
+    """The dashboard card lists the three records added last."""
+
+    def test_default_order_keeps_the_table_order(self):
+        self.assertEqual(
+            [str(clause) for clause in spare_part_order()],
+            [
+                "spare_part_requests.request_date DESC",
+                "spare_part_requests.id DESC",
+            ],
+        )
+
+    def test_created_at_desc_orders_by_the_insertion_moment(self):
+        self.assertEqual(
+            [str(clause) for clause in spare_part_order("created_at", "desc")],
+            [
+                "spare_part_requests.created_at DESC",
+                "spare_part_requests.id DESC",
+            ],
+        )
+
+    def test_request_date_is_an_accepted_sort_field(self):
+        self.assertEqual(
+            str(spare_part_order("request_date", "desc")[0]),
+            "spare_part_requests.request_date DESC",
+        )
+
+    def test_unknown_sort_field_falls_back_to_request_date(self):
+        for sort_by in (None, "", "   ", "title", "id"):
+            with self.subTest(sort_by=sort_by):
+                self.assertEqual(
+                    str(spare_part_order(sort_by, "asc")[0]),
+                    "spare_part_requests.request_date DESC",
+                )
+
+    def test_asc_direction_flips_only_the_primary_key(self):
+        clauses = spare_part_order("created_at", "asc")
+        self.assertEqual(str(clauses[0]), "spare_part_requests.created_at ASC")
+        # Aynı anda kaydedilen iki talepte yeni id yine üstte kalır.
+        self.assertEqual(str(clauses[1]), "spare_part_requests.id DESC")
+
+    def test_list_endpoint_and_repository_expose_the_sort_params(self):
+        from inspect import signature
+
+        from repositories.purchase_request_repository import (
+            PurchaseRequestRepository,
+        )
+        from routers.purchase_request_router import fetch_spare_part_requests
+
+        for method in (
+            PurchaseRequestRepository._spare_rows,
+            PurchaseRequestRepository.fetch_spare_part_requests,
+            fetch_spare_part_requests,
+        ):
+            params = signature(method).parameters
+            for name in ("sort_by", "sort_order"):
+                with self.subTest(method=method.__name__, param=name):
+                    self.assertIn(name, params)
+                    # FastAPI wraps the default in Query(...)
+                    default = params[name].default
                     self.assertIsNone(getattr(default, "default", default))
 
 

@@ -89,6 +89,38 @@ def validate_status_filter(status: Optional[str]) -> Optional[str]:
     return status
 
 
+#: ``sort_by`` values the spare-part list understands. ``request_date`` is the
+#: table's own order (newest request date first); ``created_at`` is the moment
+#: the record was typed into the system — the dashboard card orders by it.
+SPARE_PART_SORT_COLUMNS = {
+    "request_date": SparePartRequestModel.request_date,
+    "created_at": SparePartRequestModel.created_at,
+}
+
+
+def spare_part_order(
+    sort_by: Optional[str] = None, sort_order: Optional[str] = None
+):
+    """ORDER BY clauses of the spare-part list.
+
+    A blank or unknown ``sort_by`` falls back to the default list order
+    (``request_date DESC``), so the purchase-request table is unchanged. The
+    ``id`` tie-breaker stays ``DESC`` in both directions: two requests carrying
+    the same date / timestamp are listed with the newest id first.
+    """
+
+    column = SPARE_PART_SORT_COLUMNS.get((sort_by or "").strip().lower())
+    if column is None:
+        return (
+            SparePartRequestModel.request_date.desc(),
+            SparePartRequestModel.id.desc(),
+        )
+
+    direction = (sort_order or "").strip().lower()
+    order = column.asc() if direction == "asc" else column.desc()
+    return (order, SparePartRequestModel.id.desc())
+
+
 # =========================================================
 # REPOSITORY
 # =========================================================
@@ -172,6 +204,8 @@ class PurchaseRequestRepository:
         request_type_id: Optional[int] = None,
         date_from=None,
         date_to=None,
+        sort_by: Optional[str] = None,
+        sort_order: Optional[str] = None,
     ):
         query = self._spare_select()
 
@@ -259,10 +293,7 @@ class PurchaseRequestRepository:
             query = query.where(SparePartRequestModel.request_date <= date_to)
 
         result = await self.db.execute(
-            query.order_by(
-                SparePartRequestModel.request_date.desc(),
-                SparePartRequestModel.id.desc(),
-            )
+            query.order_by(*spare_part_order(sort_by, sort_order))
         )
         return result.all()
 
@@ -422,6 +453,8 @@ class PurchaseRequestRepository:
         request_type_id: Optional[int] = None,
         date_from=None,
         date_to=None,
+        sort_by: Optional[str] = None,
+        sort_order: Optional[str] = None,
     ) -> dict[str, Any]:
         limit, offset = clamp_pagination(limit, offset)
         rows = await self._spare_rows(
@@ -432,6 +465,8 @@ class PurchaseRequestRepository:
             request_type_id=request_type_id,
             date_from=date_from,
             date_to=date_to,
+            sort_by=sort_by,
+            sort_order=sort_order,
         )
 
         page = rows[offset : offset + limit]

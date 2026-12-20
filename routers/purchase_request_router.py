@@ -43,6 +43,8 @@ from schemas.purchase_request_schemas import (
     SparePartRequestCreateSchema,
     SparePartRequestSchema,
     SparePartRequestUpdateSchema,
+    SparePartSortField,
+    SparePartSortOrder,
     SparePartStatusUpdateSchema,
 )
 
@@ -53,6 +55,10 @@ router = APIRouter(dependencies=[Depends(get_current_user)])
 # SPARE PART REQUESTS — READ
 # =========================================================
 
+# ``sort_by`` / ``sort_order`` are optional so the table keeps its own order
+# (``request_date`` newest first). The dashboard's "Bekleyen Yedek Parça
+# Talepleri" card sends ``sort_by=created_at&sort_order=desc`` to show the
+# three records typed into the system last.
 @router.get("/spare-parts", response_model=PaginatedSparePartRequestSchema)
 async def fetch_spare_part_requests(
     db: Annotated[AsyncSession, Depends(get_db)],
@@ -65,6 +71,8 @@ async def fetch_spare_part_requests(
     request_type_id: Optional[int] = Query(None),
     date_from: Optional[date] = Query(None),
     date_to: Optional[date] = Query(None),
+    sort_by: Optional[SparePartSortField] = Query(None),
+    sort_order: Optional[SparePartSortOrder] = Query(None),
 ):
     try:
         return await PurchaseRequestRepository(db).fetch_spare_part_requests(
@@ -77,6 +85,8 @@ async def fetch_spare_part_requests(
             request_type_id=request_type_id,
             date_from=date_from,
             date_to=date_to,
+            sort_by=sort_by,
+            sort_order=sort_order,
         )
     except HTTPException:
         raise

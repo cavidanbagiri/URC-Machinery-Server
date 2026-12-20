@@ -29,6 +29,14 @@ MAX_ITEMS = 200
 #: What the request is waiting for (see ``SPARE_PART_STATUSES``).
 SparePartStatus = Literal["onay_bekliyor", "odeme_bekliyor", "firma_bekleniyor"]
 
+#: List sorting of the spare-part requests. ``request_date`` is the table's own
+#: order (newest request date first); ``created_at`` is the moment the record
+#: was typed into the system — the dashboard's "Bekleyen Yedek Parça Talepleri"
+#: card asks for ``sort_by=created_at&sort_order=desc`` to list the last three
+#: requests added.
+SparePartSortField = Literal["request_date", "created_at"]
+SparePartSortOrder = Literal["asc", "desc"]
+
 
 def _clean_required_text(value: str, label: str) -> str:
     value = " ".join((value or "").split())
